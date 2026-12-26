@@ -589,8 +589,9 @@ def test_get_tpu_num_slices_for_workers(
     ],
 )
 def test_get_tpu_num_slices_for_workers_chips_per_vm(
-    num_workers, chips_per_vm, expected_slices
+    monkeypatch, num_workers, chips_per_vm, expected_slices
 ):
+    monkeypatch.delenv(RAY_TPU_RESOURCE_PER_CHIP_ENV_VAR, raising=False)
     assert (
         get_tpu_num_slices_for_workers(
             topology="2x4",
@@ -599,6 +600,63 @@ def test_get_tpu_num_slices_for_workers_chips_per_vm(
             chips_per_vm=chips_per_vm,
         )
         == expected_slices
+    )
+
+
+@pytest.mark.parametrize("bad_chips_per_vm", [3, 12])
+def test_get_tpu_num_slices_for_workers_invalid_chips_per_vm_fallback(
+    monkeypatch, bad_chips_per_vm
+):
+    """Non-divisible chips_per_vm triggers the documented fallback 1 even with explicit TPU."""
+    monkeypatch.delenv(RAY_TPU_RESOURCE_PER_CHIP_ENV_VAR, raising=False)
+    assert (
+        get_tpu_num_slices_for_workers(
+            topology="2x4",
+            accelerator_type="TPU-V6E",
+            num_workers=8,
+            resources_per_worker={"TPU": 2},
+            chips_per_vm=bad_chips_per_vm,
+        )
+        == 1
+    )
+    # Valid chips_per_vm=4 on the same 8-chip slice returns 2 slices (4 workers/slice).
+    assert (
+        get_tpu_num_slices_for_workers(
+            topology="2x4",
+            accelerator_type="TPU-V6E",
+            num_workers=8,
+            resources_per_worker={"TPU": 2},
+            chips_per_vm=4,
+        )
+        == 2
+    )
+
+
+@pytest.mark.parametrize("bad_chips_per_vm", [0.5, True, False, 4.0, "4", 0, -4])
+def test_get_tpu_num_slices_for_workers_non_int_chips_per_vm_fallback(
+    monkeypatch, bad_chips_per_vm
+):
+    """Non-integer, boolean, and non-positive chips_per_vm return the fallback 1."""
+    monkeypatch.delenv(RAY_TPU_RESOURCE_PER_CHIP_ENV_VAR, raising=False)
+    assert (
+        get_tpu_num_slices_for_workers(
+            topology="2x4",
+            accelerator_type="TPU-V6E",
+            num_workers=32,
+            resources_per_worker={"TPU": 2},
+            chips_per_vm=bad_chips_per_vm,
+        )
+        == 1
+    )
+    assert (
+        get_tpu_num_slices_for_workers(
+            topology="2x4",
+            accelerator_type="TPU-V6E",
+            num_workers=32,
+            resources_per_worker={"TPU": 2},
+            chips_per_vm=4,
+        )
+        == 8
     )
 
 
@@ -1007,6 +1065,59 @@ def test_get_tpu_worker_resources_chips_per_vm_override():
     assert resources_override["TPU"] == 4
 
 
+@pytest.mark.parametrize("bad_chips_per_vm", [3, 12])
+def test_get_tpu_worker_resources_rejects_non_divisible_chips_per_vm(
+    monkeypatch, bad_chips_per_vm
+):
+    """Explicit chips_per_vm must divide total physical chips even with explicit TPU."""
+    monkeypatch.delenv(RAY_TPU_RESOURCE_PER_CHIP_ENV_VAR, raising=False)
+    with pytest.raises(ValueError, match="must evenly divide the total physical chips"):
+        get_tpu_worker_resources(
+            topology="2x4",
+            accelerator_type="TPU-V6E",
+            resources_per_worker={"TPU": 2},
+            chips_per_vm=bad_chips_per_vm,
+        )
+    assert get_tpu_worker_resources(
+        topology="2x4",
+        accelerator_type="TPU-V6E",
+        resources_per_worker={"TPU": 2},
+        chips_per_vm=4,
+    ) == (4, {"CPU": 1, "TPU": 2})
+
+
+@pytest.mark.parametrize("bad_chips_per_vm", [0.5, True, False, 4.0, "4", 0, -4])
+def test_get_tpu_worker_resources_and_spg_reject_non_int_chips_per_vm(
+    monkeypatch, bad_chips_per_vm
+):
+    """Explicit chips_per_vm must be a positive non-bool int before modulo checks."""
+    monkeypatch.delenv(RAY_TPU_RESOURCE_PER_CHIP_ENV_VAR, raising=False)
+    with pytest.raises(ValueError, match="`chips_per_vm` must be a positive integer"):
+        get_tpu_worker_resources(
+            topology="2x4",
+            accelerator_type="TPU-V6E",
+            resources_per_worker={"TPU": 2},
+            chips_per_vm=bad_chips_per_vm,
+        )
+    with (
+        patch(
+            "ray.util.tpu.reserve_tpu_slice",
+            side_effect=AssertionError("must not reserve slice"),
+        ),
+        patch(
+            "ray.util.tpu.placement_group",
+            side_effect=AssertionError("must not create placement group"),
+        ),
+        pytest.raises(ValueError, match="`chips_per_vm` must be a positive integer"),
+    ):
+        SlicePlacementGroup(
+            topology="2x4",
+            accelerator_version="v6e",
+            resources_per_bundle={"TPU": 2},
+            chips_per_vm=bad_chips_per_vm,
+        )
+
+
 def test_get_tpu_worker_resources_ray_tpu_resource_per_chip():
     """Test that tpu_resource_per_chip correctly overrides the logical TPU device calculations."""
     # Default tpu7x 2x2x2 = 2 hosts with 4 chips each (8 chips total). With multiplier=2, we should get 8 TPU logic units per VM, and 16 total.
@@ -1081,8 +1192,10 @@ def test_tpu_slice_counters_filter_by_chips_per_vm(
     mock_nodes_call,
     mock_avail_resources_call,
     mock_is_initialized,
+    monkeypatch,
 ):
     """Slice counters distinguish single-host 1x8 and multi-host 2x4 v6e-8 pools."""
+    monkeypatch.delenv(RAY_TPU_RESOURCE_PER_CHIP_ENV_VAR, raising=False)
     single_host_8 = _make_mock_tpu_node(
         True, "v6e-8", "slice-single", 0, tpu_chips=8, node_id="single-8"
     )

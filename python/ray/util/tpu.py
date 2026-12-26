@@ -170,6 +170,15 @@ def get_tpu_num_slices_for_workers(
         return 1
 
 
+def _validate_positive_chips_per_vm(chips_per_vm: Optional[int]) -> None:
+    if chips_per_vm is not None and (
+        isinstance(chips_per_vm, bool)
+        or not isinstance(chips_per_vm, int)
+        or chips_per_vm <= 0
+    ):
+        raise ValueError("`chips_per_vm` must be a positive integer.")
+
+
 @PublicAPI(stability="alpha")
 def get_tpu_worker_resources(
     topology: str,
@@ -190,7 +199,8 @@ def get_tpu_worker_resources(
         num_slices: The number of TPU slices.
         chips_per_vm: An optional override for the number of chips per VM.
             If unspecified, this is inferred automatically from the topology
-            and accelerator type.
+            and accelerator type. When specified, it must be a positive integer
+            and evenly divide the total physical chips in ``topology``.
         tpu_resource_per_chip: The number of logical TPU resources per physical chip.
             This value scales the total number of logical TPU resources reserved by the
             slice.
@@ -199,6 +209,13 @@ def get_tpu_worker_resources(
         A tuple containing:
         - num_workers: Total workers required.
         - worker_resources: The resource dictionary for a single worker.
+
+    Raises:
+        ValueError: If ``tpu_resource_per_chip`` or resolved ``chips_per_vm`` is
+            not positive, if an explicit ``chips_per_vm`` is not a positive
+            integer or does not evenly divide the total physical chips in
+            ``topology``, or if ``TPU`` resources per worker are invalid or do
+            not evenly divide the slice.
     """
     if tpu_resource_per_chip is None:
         tpu_resource_per_chip = get_tpu_resource_per_chip()
@@ -207,6 +224,8 @@ def get_tpu_worker_resources(
         raise ValueError("`tpu_resource_per_chip` must be a positive integer.")
 
     accelerator_version = get_tpu_version_from_type(accelerator_type)
+
+    _validate_positive_chips_per_vm(chips_per_vm)
 
     # Determine the physical number of chips expected per VM (host).
     resolved_chips_per_vm = (
@@ -217,12 +236,20 @@ def get_tpu_worker_resources(
     if resolved_chips_per_vm <= 0:
         raise ValueError("chips_per_vm must be positive.")
 
+    total_physical_chips = get_num_chips_from_topology(topology)
+    if chips_per_vm is not None and total_physical_chips % resolved_chips_per_vm != 0:
+        raise ValueError(
+            f"chips_per_vm ({resolved_chips_per_vm}) must evenly divide "
+            f"the total physical chips ({total_physical_chips}) in "
+            f"topology '{topology}'."
+        )
+
     # Scale physical chips to logical TPU resources per VM.
     resolved_chips_per_vm *= tpu_resource_per_chip
 
     # Calculate the total logical TPU resources in a single slice based on
     # topology and the resources per chip multiplier.
-    total_tpus_per_slice = get_num_chips_from_topology(topology) * tpu_resource_per_chip
+    total_tpus_per_slice = total_physical_chips * tpu_resource_per_chip
 
     # Total available logical TPU resources across all requested slices.
     total_tpus_available = total_tpus_per_slice * num_slices
@@ -768,12 +795,7 @@ def _get_intact_tpu_slices(
     TPU slices of the specified topology that are physically intact (alive,
     matching total chip count, and having a head worker).
     """
-    if chips_per_vm is not None and (
-        isinstance(chips_per_vm, bool)
-        or not isinstance(chips_per_vm, int)
-        or chips_per_vm <= 0
-    ):
-        raise ValueError("`chips_per_vm` must be a positive integer.")
+    _validate_positive_chips_per_vm(chips_per_vm)
 
     if not ray.is_initialized():
         return {}
@@ -994,7 +1016,8 @@ class SlicePlacementGroup:
         num_slices: Number of TPU slices in the SlicePlacementGroup. Defaults to 1 when unspecified.
         chips_per_vm: An optional override for the number of chips per VM. Useful for resolving
             ambiguous topologies (e.g. v6e 2x4) where the slice could physically consist of
-            a single 8-chip VM or two 4-chip VMs.
+            a single 8-chip VM or two 4-chip VMs. When specified, it must be a positive integer
+            and evenly divide the total physical chips in ``topology``.
         head_reservation_timeout_s: The maximum time in seconds to wait for each
             TPU head placement group to become ready. Defaults to
             ``DEFAULT_TPU_HEAD_RESERVATION_TIMEOUT_S``. Pass ``None`` to wait
@@ -1005,6 +1028,13 @@ class SlicePlacementGroup:
             If True, creates `num_slices` placement groups, 1 per slice.
         tpu_resource_per_chip: The number of logical TPU resources per physical chip. Defaults to 1.
             This scales the total logical resources reserved by each slice.
+
+    Raises:
+        ValueError: If the topology, accelerator version, resource counts, or
+            ``chips_per_vm`` override are invalid (including when an explicit
+            ``chips_per_vm`` does not evenly divide the total physical chips in
+            ``topology`` or when bundles cannot be distributed evenly across
+            hosts).
 
     Examples:
         >>> import ray  # doctest: +SKIP_EXAMPLE
@@ -1122,13 +1152,9 @@ class SlicePlacementGroup:
                 f"Invalid accelerator topology: '{self._topology}' for "
                 f"accelerator version: '{self.accelerator_version}'"
             )
-        total_physical_chips = get_num_chips_from_topology(self._topology)
-        if total_physical_chips % self._chips_per_host != 0:
-            raise ValueError(
-                f"chips_per_vm ({self._chips_per_host}) must evenly divide "
-                f"the total physical chips ({total_physical_chips}) in "
-                f"topology '{self._topology}'."
-            )
+        # Explicit chips_per_vm divisibility is enforced by
+        # get_tpu_worker_resources in __init__; default shapes for every entry
+        # in VALID_TPU_TOPOLOGY divide total physical chips evenly.
 
     def _reserve_slice(
         self,

@@ -234,8 +234,16 @@ class ScalingConfig(ScalingConfigV1):
             )
         return total_resource_map
 
-    def _validate_tpu_config(self):
-        """Validates configuration specifically for TPU usage."""
+    def _validate_tpu_config(self, allow_unset_core_fallback: bool = True) -> None:
+        """Validates configuration specifically for TPU usage.
+
+        Args:
+            allow_unset_core_fallback: When True (driver-side validation) and
+                ``RAY_TPU_RESOURCE_PER_CHIP`` is unset, allow a per-worker TPU
+                request that fits in core-per-chip units so a driver without the
+                env var can target a controller configured with it. Pass False
+                on the controller to validate against its effective env var.
+        """
         max_workers = self.max_workers
 
         if self.use_gpu and self.use_tpu:
@@ -268,6 +276,7 @@ class ScalingConfig(ScalingConfigV1):
                     "`chips_per_vm` is set."
                 )
 
+        explicit_tpus_per_worker: Optional[int] = None
         if (
             isinstance(self.resources_per_worker, dict)
             and "TPU" in self.resources_per_worker
@@ -284,6 +293,7 @@ class ScalingConfig(ScalingConfigV1):
                     "`use_tpu` is True but `TPU` in `resources_per_worker` must be a "
                     f"positive integer, got {tpu_val!r}."
                 )
+            explicit_tpus_per_worker = int(tpu_val)
 
         if max_workers > 1:
             if not self.topology:
@@ -301,6 +311,12 @@ class ScalingConfig(ScalingConfigV1):
                     "Cannot set `label_selector` when `use_tpu=True` because "
                     "Ray Train automatically reserves a TPU slice with a predefined label."
                 )
+
+        # Parse eagerly for all TPU configs because constants.py forwards a set
+        # RAY_TPU_RESOURCE_PER_CHIP to the controller and workers even without a
+        # topology, and malformed values would otherwise fail during worker
+        # visibility setup and trigger unbounded startup retries.
+        tpu_resource_per_chip = get_tpu_resource_per_chip()
 
         # Validate TPU resources when both topology and accelerator type are specified.
         if self.topology and self.accelerator_type:
@@ -342,19 +358,52 @@ class ScalingConfig(ScalingConfigV1):
                     f"'{norm_topology}'."
                 )
 
-            tpu_resource_per_chip = get_tpu_resource_per_chip()
             cores_per_chip = get_tpu_cores_per_chip(tpu_version)
             # An unset driver may submit to a controller counting each core.
             # Only try that layout if the request cannot fit in chip units.
-            # Fixed runs check actual host capacity in SlicePlacementGroup at
-            # reservation; elastic runs with RAY_TPU_RESOURCE_PER_CHIP unset
-            # everywhere never reach SlicePlacementGroup and wait at 0 workers
-            # in ElasticScalingPolicy.
+            # TrainController revalidates with allow_unset_core_fallback=False
+            # against its effective RAY_TPU_RESOURCE_PER_CHIP before starting
+            # callbacks or scaling policies.
             if (
-                not env_set_by_user(RAY_TPU_RESOURCE_PER_CHIP_ENV_VAR)
+                allow_unset_core_fallback
+                and not env_set_by_user(RAY_TPU_RESOURCE_PER_CHIP_ENV_VAR)
                 and resolved_chips_per_vm % self.num_tpus_per_worker != 0
             ):
                 tpu_resource_per_chip = cores_per_chip
+
+            logical_devices_per_host = resolved_chips_per_vm * tpu_resource_per_chip
+            max_devices_per_host = resolved_chips_per_vm * cores_per_chip
+            tpus_per_worker = (
+                explicit_tpus_per_worker
+                if explicit_tpus_per_worker is not None
+                else logical_devices_per_host
+            )
+            if logical_devices_per_host % tpus_per_worker != 0:
+                hint = ""
+                if (
+                    not allow_unset_core_fallback
+                    and not env_set_by_user(RAY_TPU_RESOURCE_PER_CHIP_ENV_VAR)
+                    and logical_devices_per_host
+                    < tpus_per_worker
+                    <= max_devices_per_host
+                ):
+                    hint = (
+                        f" Set {RAY_TPU_RESOURCE_PER_CHIP_ENV_VAR} if cluster "
+                        "nodes expose multiple logical TPUs per chip."
+                    )
+                raise ValueError(
+                    f"TPU resources per worker ({tpus_per_worker}) must evenly "
+                    f"divide the logical TPU devices per host "
+                    f"({logical_devices_per_host}) for topology '{norm_topology}' "
+                    f"with chips_per_vm={resolved_chips_per_vm}.{hint}"
+                )
+
+            if tpus_per_worker > max_devices_per_host:
+                raise ValueError(
+                    f"TPU resources per worker ({tpus_per_worker}) exceed the "
+                    f"maximum logical TPU devices per host ({max_devices_per_host}) "
+                    f"for {tpu_version} with chips_per_vm={resolved_chips_per_vm}."
+                )
 
             try:
                 workers_per_slice, tpu_resources = get_tpu_worker_resources(
@@ -370,24 +419,6 @@ class ScalingConfig(ScalingConfigV1):
                     f"Could not parse TPU topology details for "
                     f"type={self.accelerator_type}, "
                     f"topology={self.topology}. Error: {e}"
-                )
-
-            logical_devices_per_host = resolved_chips_per_vm * tpu_resource_per_chip
-            tpus_per_worker = int(tpu_resources["TPU"])
-            if logical_devices_per_host % tpus_per_worker != 0:
-                raise ValueError(
-                    f"TPU resources per worker ({tpus_per_worker}) must evenly "
-                    f"divide the logical TPU devices per host "
-                    f"({logical_devices_per_host}) for topology '{norm_topology}' "
-                    f"with chips_per_vm={resolved_chips_per_vm}."
-                )
-
-            max_devices_per_host = resolved_chips_per_vm * cores_per_chip
-            if tpus_per_worker > max_devices_per_host:
-                raise ValueError(
-                    f"TPU resources per worker ({tpus_per_worker}) exceed the "
-                    f"maximum logical TPU devices per host ({max_devices_per_host}) "
-                    f"for {tpu_version} with chips_per_vm={resolved_chips_per_vm}."
                 )
 
             if workers_per_slice > 0 and max_workers % workers_per_slice != 0:

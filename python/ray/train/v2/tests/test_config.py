@@ -1,16 +1,28 @@
 import dataclasses
 import os
+import pickle
 from unittest.mock import MagicMock
 
 import pyarrow.fs
 import pytest
 
+from ray._common.utils import RESOURCE_CONSTRAINT_PREFIX
 from ray._private.accelerators.tpu import RAY_TPU_RESOURCE_PER_CHIP_ENV_VAR
 from ray.train import RunConfig, ScalingConfig
 from ray.train.v2._internal.constants import get_env_vars_to_propagate
 from ray.train.v2._internal.execution.controller.controller import TrainController
+from ray.train.v2._internal.execution.controller.state import (
+    ErroredState,
+    InitializingState,
+)
 from ray.train.v2._internal.execution.worker_group import WorkerGroupContext
-from ray.util.tpu import SlicePlacementGroup
+from ray.train.v2.api.exceptions import ControllerError
+from ray.util.tpu import SlicePlacementGroup, get_tpu_version_from_type
+
+
+@pytest.fixture(autouse=True)
+def _clear_tpu_resource_per_chip(monkeypatch):
+    monkeypatch.delenv(RAY_TPU_RESOURCE_PER_CHIP_ENV_VAR, raising=False)
 
 
 def test_scaling_config_validation():
@@ -308,7 +320,7 @@ def test_scaling_config_tpu_chips_per_vm_unsupported_options(
         ("2x4", "TPU-V6E", 8, 1, 8),
         ("2x4", "TPU-V5LITEPOD", 4, 2, 4),
         ("2x4", "TPU-V5LITEPOD", 8, 1, 8),
-        ("2x2x2", "tpu7x", 4, 2, 4),
+        ("2x2x2", "TPU-V7X", 4, 2, 4),
         ("2x2x2", "TPU-V4", 4, 2, 4),
         ("2x2x2", "TPU-V5P", 4, 2, 4),
     ],
@@ -324,6 +336,13 @@ def test_scaling_config_tpu_chips_per_vm_supported_options(
         chips_per_vm=chips_per_vm,
     )
     assert cfg.resources_per_worker == {"CPU": 1, "TPU": expected_tpu}
+    canonical_type = f"TPU-{get_tpu_version_from_type(accelerator_type).upper()}"
+    assert accelerator_type == canonical_type
+    assert cfg._resources_per_worker_not_none == {
+        "CPU": 1,
+        "TPU": expected_tpu,
+        f"{RESOURCE_CONSTRAINT_PREFIX}{canonical_type}": 0.001,
+    }
 
 
 @pytest.mark.parametrize(
@@ -558,6 +577,20 @@ def test_tpu7x_driver_distinguishes_explicit_one_from_unset(monkeypatch):
     assert _tpu7x_full_host_config().num_tpus_per_worker == 8
 
 
+def test_tpu7x_single_host_reports_host_divisibility_error(monkeypatch):
+    monkeypatch.setenv(RAY_TPU_RESOURCE_PER_CHIP_ENV_VAR, "1")
+    with pytest.raises(
+        ValueError, match=r"must evenly divide the logical TPU devices per host \(4\)"
+    ):
+        ScalingConfig(
+            num_workers=1,
+            use_tpu=True,
+            accelerator_type="TPU-V7X",
+            topology="2x2x1",
+            resources_per_worker={"TPU": 8},
+        )
+
+
 def test_tpu_request_cannot_exceed_generation_capacity(monkeypatch):
     monkeypatch.setenv(RAY_TPU_RESOURCE_PER_CHIP_ENV_VAR, "2")
     with pytest.raises(ValueError, match="logical TPU devices per host"):
@@ -569,6 +602,89 @@ def test_tpu_request_cannot_exceed_generation_capacity(monkeypatch):
             chips_per_vm=4,
             resources_per_worker={"TPU": 8},
         )
+
+
+def _run_controller_start_offline(scaling_config: ScalingConfig):
+    controller = object.__new__(TrainController)
+    controller._train_run_context = MagicMock(scaling_config=scaling_config)
+    controller._state = InitializingState()
+    mock_hook = MagicMock(return_value=None)
+    controller._run_controller_hook = mock_hook
+    controller._start()
+    return controller.get_state(), mock_hook
+
+
+@pytest.mark.parametrize("bad_value", ["0", "", "-1", "1.5", "abc"])
+def test_single_tpu_worker_rejects_malformed_resource_per_chip(monkeypatch, bad_value):
+    """Malformed RAY_TPU_RESOURCE_PER_CHIP fails fast even without a TPU topology."""
+    layouts = [
+        (1, None, None),
+        (1, "2x2x1", None),
+        (1, None, "TPU-V7X"),
+        ((0, 1), None, None),
+    ]
+    for num_workers, topology, accelerator_type in layouts:
+        monkeypatch.setenv(RAY_TPU_RESOURCE_PER_CHIP_ENV_VAR, bad_value)
+        with pytest.raises(
+            ValueError,
+            match=f"{RAY_TPU_RESOURCE_PER_CHIP_ENV_VAR} must be a positive integer",
+        ):
+            ScalingConfig(
+                num_workers=num_workers,
+                use_tpu=True,
+                topology=topology,
+                accelerator_type=accelerator_type,
+            )
+
+        # Unset driver succeeds, then controller with malformed env fails before hooks.
+        monkeypatch.delenv(RAY_TPU_RESOURCE_PER_CHIP_ENV_VAR, raising=False)
+        driver_cfg = ScalingConfig(
+            num_workers=num_workers,
+            use_tpu=True,
+            topology=topology,
+            accelerator_type=accelerator_type,
+        )
+        controller_cfg = pickle.loads(pickle.dumps(driver_cfg))
+        monkeypatch.setenv(RAY_TPU_RESOURCE_PER_CHIP_ENV_VAR, bad_value)
+        state, mock_hook = _run_controller_start_offline(controller_cfg)
+        assert isinstance(state, ErroredState), (
+            bad_value,
+            num_workers,
+            topology,
+            state,
+        )
+        assert isinstance(state.training_failed_error, ControllerError)
+        assert isinstance(state.training_failed_error.controller_failure, ValueError)
+        assert f"{RAY_TPU_RESOURCE_PER_CHIP_ENV_VAR} must be a positive integer" in str(
+            state.training_failed_error.controller_failure
+        )
+        mock_hook.assert_not_called()
+
+
+def test_single_tpu_worker_and_non_tpu_resource_per_chip_boundaries(monkeypatch):
+    """Valid single-worker TPU values, non-TPU configs, and TPU=0 keep prior behavior."""
+    for bad_value in ("0", "", "-1", "1.5", "abc"):
+        monkeypatch.setenv(RAY_TPU_RESOURCE_PER_CHIP_ENV_VAR, bad_value)
+        non_tpu_cfg = ScalingConfig(num_workers=1, use_tpu=False)
+        state, mock_hook = _run_controller_start_offline(non_tpu_cfg)
+        assert isinstance(state, InitializingState)
+        mock_hook.assert_called_once()
+
+    for valid_value in (None, "1", "2"):
+        if valid_value is None:
+            monkeypatch.delenv(RAY_TPU_RESOURCE_PER_CHIP_ENV_VAR, raising=False)
+        else:
+            monkeypatch.setenv(RAY_TPU_RESOURCE_PER_CHIP_ENV_VAR, valid_value)
+        tpu_cfg = ScalingConfig(num_workers=1, use_tpu=True)
+        state, mock_hook = _run_controller_start_offline(tpu_cfg)
+        assert isinstance(state, InitializingState)
+        mock_hook.assert_called_once()
+
+    monkeypatch.setenv(RAY_TPU_RESOURCE_PER_CHIP_ENV_VAR, "0")
+    with pytest.raises(
+        ValueError, match="`TPU` in `resources_per_worker` must be a positive integer"
+    ):
+        ScalingConfig(num_workers=1, use_tpu=True, resources_per_worker={"TPU": 0})
 
 
 def test_storage_filesystem_repr():
